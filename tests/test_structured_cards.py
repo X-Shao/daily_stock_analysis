@@ -304,6 +304,27 @@ def test_email_card_html_combined_report_structure_and_size():
     assert "光模块业绩超预期" in html_doc
 
 
+def test_email_card_dark_mode_and_single_stock_pushplus_budget():
+    from src.notification_sender.pushplus_sender import PUSHPLUS_HTML_CARD_MAX_BYTES
+
+    vm = _sample_dashboard(include_market=False, stocks=(_sample_stock(),))
+    html_doc = render_email_card_html(vm)
+    assert html_doc is not None
+    assert len(html_doc.encode("utf-8")) <= PUSHPLUS_HTML_CARD_MAX_BYTES
+    assert "作战点位" in html_doc
+    assert '<meta name="color-scheme" content="light dark">' in html_doc
+    assert '<meta name="supported-color-schemes" content="light dark">' in html_doc
+    dark = html_doc.split("@media (prefers-color-scheme: dark){", 1)[1].split("}}", 1)[0]
+    assert ".card{background:#1e293b;color:#f1f5f9" in dark
+    assert ".red{color:#fecaca" in dark and ".green{color:#a7f3d0" in dark
+    assert "[data-ogsc] .card" in html_doc and "[data-ogsb] .card" in html_doc
+    # Without the stylesheet, the entire report below the hero must inherit client colors.
+    content = html_doc.split('class="card"', 1)[1]
+    assert 'class="w tint red"' in content
+    assert 'class="w tint green"' in content
+    assert not re.search(r'style="[^"]*\bcolor:', content)
+
+
 def test_email_card_html_escapes_untrusted_text():
     evil_stock = _sample_stock(name='<script>alert("xss")</script>')
     vm = _sample_dashboard(include_market=False, stocks=(evil_stock,))
@@ -1023,6 +1044,68 @@ def test_discord_flattens_tables_and_custom_webhook_chunks_without_tail_loss():
     assert "尾部风险提示绝不丢弃！" in cw_posted[-1]
 
 
+@pytest.mark.parametrize("body", ["# fallback md", ""])
+def test_pushplus_preserves_near_limit_card_without_outlook_styles(body):
+    from src.notification_sender.pushplus_sender import PUSHPLUS_HTML_CARD_MAX_BYTES
+
+    # Extra 630 UTF-8 bytes: this card fit before dark mode, but Outlook selectors tipped it over.
+    stock = _sample_stock()
+    levels = tuple(
+        replace(level, note=level.note + "补" * 210) if level.tone == "stop" else level
+        for level in stock.sniper_levels
+    )
+    vm = _sample_dashboard(include_market=False, stocks=(replace(stock, sniper_levels=levels),))
+    sender = PushplusSender(SimpleNamespace(pushplus_token="tok", pushplus_topic=None, pushplus_max_bytes=20000))
+    with patch("src.notification_sender.pushplus_sender.requests.post") as post:
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {"code": 200}
+        assert sender.send_to_pushplus(body, viewmodel=vm) is True
+    post.assert_called_once()
+    payload = post.call_args.kwargs["json"]
+    assert payload["template"] == "html"
+    card = payload["content"]
+    assert len(card.encode("utf-8")) <= PUSHPLUS_HTML_CARD_MAX_BYTES
+    assert "补" * 210 in card and "22.40元" in card
+    assert "prefers-color-scheme: dark" in card
+    assert "data-ogsc" not in card and "data-ogsb" not in card
+
+
+@pytest.mark.parametrize("with_body", [True, False])
+def test_pushplus_preserves_text_heavy_market_review_near_limit(with_body):
+    from src.notification_sender.pushplus_sender import PUSHPLUS_HTML_CARD_MAX_BYTES
+    from src.services.report_viewmodel import build_market_review_viewmodel
+
+    sample = _sample_market_review()
+    indices = [
+        SimpleNamespace(
+            name=index.name, code=index.code, current=float(index.close.replace(",", "")),
+            change_pct=float(index.change_pct[:-1]), amplitude=float(index.extras[0].value[:-1]),
+            amount=6240e8,
+        )
+        for index in sample.indices
+    ]
+    observation = "市场延续分化，成交和风险偏好尚未同步回升。留意午后板块轮动及收盘前流动性变化。"
+    markdown = sample.summary_markdown + "\n### 盘中走势与风险\n" + "\n".join(
+        f"{i}. 观察提示{observation}" for i in range(1, 74)
+    )
+    vm = build_market_review_viewmodel(
+        SimpleNamespace(date=sample.report_date, indices=indices), report_markdown=markdown,
+    )
+    sender = PushplusSender(SimpleNamespace(pushplus_token="tok", pushplus_topic=None, pushplus_max_bytes=20000))
+    with patch("src.notification_sender.pushplus_sender.requests.post") as post:
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {"code": 200}
+        assert sender.send_to_pushplus(markdown if with_body else "", viewmodel=vm)
+    post.assert_called_once()
+    payload = post.call_args.kwargs["json"]
+    assert payload["template"] == "html"
+    html = payload["content"]
+    assert len(html.encode("utf-8")) <= PUSHPLUS_HTML_CARD_MAX_BYTES
+    assert html.count(observation) == 73
+    assert all(index.name in html for index in indices)
+    assert "prefers-color-scheme: dark" in html
+
+
 def test_pushplus_uses_card_html_under_19_5kb_and_falls_back_when_oversized():
     cfg = SimpleNamespace(pushplus_token="tok", pushplus_topic=None, pushplus_max_bytes=20000)
     sender = PushplusSender(cfg)
@@ -1344,3 +1427,40 @@ def test_context_sections_render_cleanly_across_all_four_rich_channels():
         assert ch.count("<font ") == ch.count("</font>")
     lp_all = "".join(lp_chunks)
     assert "**超长前置标题**" in lp_all and "尾标正文KEEP_ME" in lp_all
+
+
+def test_email_card_renderer_prefers_pyinstaller_meipass_and_packaging_bundles_templates(tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+    from src.services.email_card_renderer import _resolve_templates_dir
+
+    bundled_templates = tmp_path / "templates"
+    bundled_templates.mkdir(parents=True, exist_ok=True)
+    (bundled_templates / "email_report.html.j2").write_text(
+        "<!DOCTYPE html><html lang=\"{{ html_lang }}\"><body>MEIPASS:{{ doc_title }}</body></html>",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+    assert _resolve_templates_dir() == bundled_templates
+    vm = _sample_market_review()
+    rendered = render_email_card_html(vm)
+    assert rendered is not None
+    assert "MEIPASS:2026-04-20 大盘复盘" in rendered
+
+    empty_bundle = tmp_path / "empty_bundle"
+    empty_bundle.mkdir()
+    monkeypatch.setattr(sys, "_MEIPASS", str(empty_bundle), raising=False)
+    assert (_resolve_templates_dir() / "email_report.html.j2").is_file()
+
+    repo_root = Path(__file__).resolve().parent.parent
+    dockerfile = (repo_root / "docker" / "Dockerfile").read_text(encoding="utf-8")
+    win_script = (repo_root / "scripts" / "build-backend.ps1").read_text(encoding="utf-8")
+    mac_script = (repo_root / "scripts" / "build-backend-macos.sh").read_text(encoding="utf-8")
+
+    assert "COPY templates/ ./templates/" in dockerfile
+    assert "'--add-data', 'templates;templates'" in win_script
+    assert '--add-data "templates:templates"' in mac_script
+    for script_text in (win_script, mac_script):
+        assert "email_report.html.j2" in script_text
+        assert "report_markdown.j2" in script_text
