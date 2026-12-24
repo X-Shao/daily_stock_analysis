@@ -107,6 +107,7 @@ from src.services.decision_signal_extractor import (
 )
 from src.services.stock_list_parser import AnalysisTarget, ParseStatus, parse_analysis_target
 from src.services.decision_signal_summary import summarize_decision_signal
+from src.core.batch_coverage import BatchAnalysisResults, BatchCoverage, coverage_text
 from src.core.stock_execution_context import (
     StockCancellationToken,
     is_current_stock_cancelled as _is_current_stock_cancelled,
@@ -227,6 +228,7 @@ class _DaemonThreadStockExecutor:
                         len(pending),
                     )
                     for future in pending:
+                        future._dsa_failure = "slot_timeout"
                         future.set_result(None)
                     return set()
                 self._condition.wait(timeout=remaining)
@@ -259,6 +261,7 @@ class _DaemonThreadStockExecutor:
                 work_done.set()
                 self._active.pop(future)
                 self._occupied.remove(future)
+                future._dsa_failure = "failed"
                 future.set_result(None)
                 self._condition.notify_all()
         if not self._queue:
@@ -271,6 +274,8 @@ class _DaemonThreadStockExecutor:
             if not token.is_cancelled():
                 result = function(code, **kwargs)
         except BaseException as exc:
+            if not token.is_cancelled():
+                future._dsa_failure = "failed"
             logger.warning("[%s] Stock analysis thread terminated abnormally (%s): %s", code, type(exc).__name__, exc)
         finally:
             set_current_stock_cancellation(previous)
@@ -296,6 +301,7 @@ class _DaemonThreadStockExecutor:
             if future.done():
                 return
             token.request_cancel()
+            future._dsa_failure = "timeout"
         logger.warning(
             "[%s] Single-stock analysis timed out (%ss); "
             "marked cancelled and keeping execution slot until thread exits",
@@ -330,6 +336,14 @@ class _DaemonThreadStockExecutor:
         if wait:
             with self._condition:
                 self._condition.wait_for(lambda: not self._active and not self._queue)
+
+
+class _DaemonThreadMarketContextExecutor(_DaemonThreadStockExecutor):
+    """Shared market setup has a separate deadline and execution slot."""
+
+    _condition = threading.Condition()
+    _occupied: set[Future] = set()
+    _waiting: Dict["_DaemonThreadStockExecutor", None] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -686,6 +700,7 @@ class StockAnalysisPipeline:
         *,
         portfolio_context: Optional[Dict[str, Any]] = None,
         cross_asset_cutoff_at: Optional[datetime] = None,
+        prepared_market_contexts: Optional[Dict[Tuple[str, date], Optional[DailyMarketContext]]] = None,
     ) -> Optional[AnalysisResult]:
         """
         分析单只股票（增强版：含量比、换手率、筹码分析、多维度情报）
@@ -743,10 +758,13 @@ class StockAnalysisPipeline:
                     market,
                     current_time=current_time,
                 )
-            daily_market_context = self._load_daily_market_context(
-                market,
-                target_date=daily_market_target_date,
-            )
+            if prepared_market_contexts is not None:
+                daily_market_context = prepared_market_contexts.get((market, daily_market_target_date))
+            else:
+                daily_market_context = self._load_daily_market_context(
+                    market,
+                    target_date=daily_market_target_date,
+                )
 
             self._emit_progress(18, f"{code}：正在获取行情与筹码数据")
             # 获取股票名称（先走轻量名称路径，后续若 realtime_quote 有 name 再覆盖）
@@ -4579,6 +4597,7 @@ class StockAnalysisPipeline:
         analysis_target: Optional[AnalysisTarget] = None,
         *,
         cross_asset_cutoff_at: Optional[datetime] = None,
+        prepared_market_contexts: Optional[Dict[Tuple[str, date], Optional[DailyMarketContext]]] = None,
     ) -> Optional[AnalysisResult]:
         """
         处理单只股票的完整流程
@@ -4676,6 +4695,8 @@ class StockAnalysisPipeline:
                     "portfolio_context",
                 ):
                     analyze_kwargs["portfolio_context"] = hydrated_portfolio_context
+            if prepared_market_contexts is not None:
+                analyze_kwargs["prepared_market_contexts"] = prepared_market_contexts
             result = self.analyze_stock(code, report_type, **analyze_kwargs)
             if _is_current_stock_cancelled():
                 logger.warning("[%s] Cancelled due to timeout, discarding analysis result", code)
@@ -4730,6 +4751,55 @@ class StockAnalysisPipeline:
         if not dry_run and not _is_current_stock_cancelled():
             self.fetcher_manager.prefetch_stock_names(stock_codes, use_bulk=False)
 
+    def _prepare_batch_market_contexts(
+        self, stock_codes, analysis_targets, reference_time, timeout_seconds
+    ):
+        """Resolve each shared context before starting any individual stock deadline."""
+        contexts = {}
+        unavailable = []
+        timed_out = set()
+        keys = {}
+        for idx, code in enumerate(stock_codes):
+            target = analysis_targets[idx] if analysis_targets is not None else None
+            market = (
+                "cn" if target is not None and target.asset_type == ParseStatus.INDEX
+                else get_market_for_stock(normalize_stock_code(code))
+            )
+            if market not in {"cn", "hk", "us", "jp", "kr", "tw", "au"}:
+                continue
+            target_date = self._resolve_resume_target_date(
+                code, current_time=reference_time, analysis_target=target,
+            )
+            keys[(market, target_date)] = None
+        # Independent deadline (same configured duration, not the stock timer).
+        # Draining shared work keeps its own slot, never a stock slot.
+        executor = _DaemonThreadMarketContextExecutor(timeout_seconds or 300, 1)
+        try:
+            futures = {
+                executor.submit(self._load_daily_market_context, market, target_date=target_date): (market, target_date)
+                for market, target_date in keys
+            }
+            pending = set(futures)
+            while pending:
+                done = executor.wait_for_results(pending)
+                if not done:
+                    done = set(pending)
+                pending.difference_update(done)
+                for future in done:
+                    key = futures[future]
+                    context = future.result()
+                    contexts[key] = context
+                    if context is None:
+                        unavailable.append(f"{key[0]} {key[1]}")
+                        if getattr(future, "_dsa_failure", None) in {"timeout", "slot_timeout"}:
+                            timed_out.add(key[0])
+            if unavailable:
+                logger.warning("Shared market context unavailable: %s; continuing stock analysis", ", ".join(unavailable))
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+        self._batch_market_context_timed_out = timed_out
+        return contexts, tuple(sorted(unavailable))
+
     def run(
         self,
         stock_codes: Optional[List[str]] = None,
@@ -4760,7 +4830,8 @@ class StockAnalysisPipeline:
             分析结果列表
         """
         start_time = time.time()
-        
+        self._batch_market_context_timed_out = set()
+
         # 使用配置中的股票列表
         if stock_codes is None:
             self.config.refresh_stock_list()
@@ -4834,7 +4905,21 @@ class StockAnalysisPipeline:
                 report_type_str,
             )
         
-        results: List[AnalysisResult] = []
+        results = BatchAnalysisResults()
+        failures = []
+        prepared_contexts = None
+        missing_contexts = ()
+        if (
+            not dry_run
+            and getattr(self, "query_source", None) == "cli"
+            and getattr(self, "daily_market_context_enabled", False) is True
+            and getattr(self, "daily_market_context_allow_generate", False) is True
+            and getattr(self.config, "market_review_enabled", False) is True
+            and getattr(self.config, "daily_market_context_enabled", True) is True
+        ):
+            prepared_contexts, missing_contexts = self._prepare_batch_market_contexts(
+                stock_codes, analysis_targets, resume_reference_time, per_stock_timeout,
+            )
 
         # 使用线程池并发处理，并为单只股票卡死提供有界超时隔离
         # 注意：max_workers 设置较低（默认3）以避免触发反爬
@@ -4870,6 +4955,8 @@ class StockAnalysisPipeline:
                 }
                 if target is not None:
                     submit_kwargs["analysis_target"] = target
+                if prepared_contexts is not None:
+                    submit_kwargs["prepared_market_contexts"] = prepared_contexts
                 future = executor.submit(
                     self.process_single_stock,
                     code,
@@ -4883,6 +4970,7 @@ class StockAnalysisPipeline:
                 if isinstance(executor, _DaemonThreadStockExecutor):
                     done = executor.wait_for_results(pending)
                     if not done:
+                        failures.extend((future_to_code[f], "slot_timeout") for f in pending)
                         break
                     pending.difference_update(done)
                 else:
@@ -4902,10 +4990,14 @@ class StockAnalysisPipeline:
                                     fallback_code=code,
                                 )
                         elif result and not result.success:
+                            failures.append((code, "failed"))
                             logger.warning(
                                 f"[{code}] Analysis result marked as failed, excluded from summary: "
                                 f"{result.error_message or 'unknown reason'}"
                             )
+
+                        else:
+                            failures.append((code, getattr(future, "_dsa_failure", "empty")))
 
                         # Issue #128: 分析间隔 - 在个股分析和大盘分析之间添加延迟
                         if completed_count < len(stock_codes) and analysis_delay > 0:
@@ -4913,6 +5005,7 @@ class StockAnalysisPipeline:
                             time.sleep(analysis_delay)
 
                     except Exception as e:
+                        failures.append((code, "failed"))
                         logger.error(f"[{code}] Task execution failed: {e}")
 
         finally:
@@ -4944,16 +5037,19 @@ class StockAnalysisPipeline:
         else:
             success_count = len(results)
             fail_count = len(stock_codes) - success_count
-        
+            results.coverage = BatchCoverage(
+                len(stock_codes), success_count, tuple(sorted(failures)), missing_contexts,
+            )
+
         logger.info("===== Analysis completed =====")
         logger.info(f"Succeeded: {success_count}, failed: {fail_count}, elapsed: {elapsed_time:.2f}s")
         
         # 保存报告到本地文件（无论是否推送通知都保存）
-        if results and not dry_run:
+        if not dry_run:
             self._save_local_report(results, report_type)
 
         # 发送通知（单股推送模式下跳过汇总推送，避免重复）
-        if results and send_notification and not dry_run:
+        if send_notification and not dry_run:
             if single_stock_notify:
                 # 单股推送模式：只保存汇总报告，不再重复推送
                 logger.info("Single-stock notification mode: skipping summary push, saving report locally only")
@@ -5373,6 +5469,9 @@ class StockAnalysisPipeline:
                             dashboard_content = self.notifier.generate_brief_report(results)
                         else:
                             dashboard_content = self.notifier.generate_wechat_dashboard(results)
+                        coverage = coverage_text(results, getattr(self.config, "report_language", "zh"))
+                        if coverage:
+                            dashboard_content = f"{coverage}\n\n{dashboard_content}"
                         logger.info(f"WeChat Work dashboard length: {len(dashboard_content)} chars")
                         logger.debug(f"WeChat Work push content:\n{dashboard_content}")
                         wechat_image_bytes = None

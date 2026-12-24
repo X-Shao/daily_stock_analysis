@@ -456,14 +456,23 @@ class NotificationService(
         report_date: Optional[str] = None,
     ) -> str:
         """Generate the aggregate report content used by merge/save/push paths."""
+        from src.core.batch_coverage import BatchAnalysisResults, coverage_text
+
         normalized_type = self._normalize_report_type(report_type)
-        if normalized_type == ReportType.BRIEF:
+        coverage = coverage_text(results, self._get_report_language(results))
+        if coverage and not results:
+            content = coverage
+        elif normalized_type == ReportType.BRIEF:
             content = self.generate_brief_report(results, report_date=report_date)
         else:
             content = self.generate_dashboard_report(results, report_date=report_date)
+        if coverage and results:
+            content = f"{coverage}\n\n{content}"
+        cached_results = BatchAnalysisResults(results)
+        cached_results.coverage = getattr(results, "coverage", None)
         self._last_aggregate_vm_inputs = (
             content,
-            list(results or []),
+            cached_results,
             normalized_type,
             report_date,
         )
@@ -573,6 +582,7 @@ class NotificationService(
     ):
         """Build the runtime DashboardReportViewModel for channel-native renderers."""
         from src.services.report_viewmodel import build_dashboard_viewmodel
+        from src.core.batch_coverage import coverage_text
 
         report_language = self._get_report_language(results)
         effective_summary_only = (
@@ -609,6 +619,7 @@ class NotificationService(
             show_llm_model=self._should_show_llm_model(),
             markdown_fallback=markdown_fallback,
             market_status_line=self._public_market_status_line(results, report_language),
+            analysis_coverage=coverage_text(results, report_language),
             fundamentals_fn=self._extract_fundamentals_for_viewmodel,
             empty_news_fn=self._empty_news_disclosure,
             market_review=effective_market_review,

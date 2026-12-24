@@ -754,6 +754,8 @@ def build_feishu_cards_v2(
         return paged or []
 
     stocks = list(getattr(viewmodel, "stocks", ()) or ())
+    coverage = getattr(viewmodel, "analysis_coverage", "")
+    coverage_elements = [{"tag": "markdown", "content": _esc_md(coverage)}] if coverage else []
     market_review = getattr(viewmodel, "market_review", None)
     cards: List[Dict[str, Any]] = []
 
@@ -795,7 +797,7 @@ def build_feishu_cards_v2(
             subtitle=getattr(viewmodel, "report_date", ""),
             template=tmpl,
             tags=_dashboard_header_tags(viewmodel, ui),
-            elements=summary_elems,
+            elements=coverage_elements + summary_elems,
             web_url=web_url,
             web_cta_label=ui["open_web"],
             footer=footer,
@@ -829,7 +831,7 @@ def build_feishu_cards_v2(
             subtitle=subtitle,
             template=tmpl,
             tags=tags,
-            elements=_build_stock_elements(s, ui, show_stock_heading=False),
+            elements=coverage_elements + _build_stock_elements(s, ui, show_stock_heading=False),
             web_url=web_url,
             web_cta_label=ui["open_web"],
             footer=footer,
@@ -843,7 +845,7 @@ def build_feishu_cards_v2(
         return cards
 
     # Multi-stock dashboard: try combined single card first; split per stock if over byte budget.
-    combined_elems: List[Dict[str, Any]] = []
+    combined_elems: List[Dict[str, Any]] = list(coverage_elements)
     for idx, s in enumerate(stocks):
         if idx > 0:
             combined_elems.append({"tag": "hr"})
@@ -881,7 +883,7 @@ def build_feishu_cards_v2(
             subtitle=f"{getattr(viewmodel, 'report_date', '')} · {s.current_price} {s.change_pct}".strip(" ·"),
             template=s_tmpl,
             tags=s_tags,
-            elements=_build_stock_elements(s, ui, show_stock_heading=False),
+            elements=(coverage_elements if idx == 1 else []) + _build_stock_elements(s, ui, show_stock_heading=False),
             web_url=web_url if idx == total else "",
             web_cta_label=ui["open_web"],
             footer=footer if idx == total else "",

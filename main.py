@@ -1358,6 +1358,16 @@ def run_full_analysis(
                 analysis_targets=analysis_targets,
             )
 
+        from src.core.batch_coverage import coverage_text
+
+        batch_coverage = coverage_text(results, getattr(config, "report_language", "zh"))
+        if batch_coverage and os.environ.get("GITHUB_STEP_SUMMARY"):
+            try:
+                with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary_file:
+                    summary_file.write(f"## Stock analysis coverage\n\n{batch_coverage}\n\n")
+            except OSError as exc:
+                logger.warning("Could not write stock analysis step summary: %s", exc)
+
         if should_use_daily_market_context and not market_context_summary:
             (
                 market_context_summary,
@@ -1451,7 +1461,15 @@ def run_full_analysis(
 
             review_result = None
             market_review_skipped_by_lock = False
-            if not can_skip_market_review:
+            context_timed_out = getattr(pipeline, "_batch_market_context_timed_out", set())
+            matching_context_timeout = (
+                isinstance(context_timed_out, set)
+                and market_review_region in context_timed_out
+                and not can_skip_market_review
+            )
+            if matching_context_timeout:
+                logger.warning("Shared market context timed out; not retrying the same market review in this run")
+            if not can_skip_market_review and not matching_context_timeout:
                 if analysis_delay > 0:
                     logger.info(
                         f"Waiting {analysis_delay}s before running market review (to avoid API rate limits)..."
@@ -1530,14 +1548,18 @@ def run_full_analysis(
                 "No report generated in this run: "
                 "neither expected stock analysis nor market review produced results."
             )
-            return _return_with_auto_backtest(False)
+            if not batch_coverage:
+                return _return_with_auto_backtest(False)
+            # Allow a truthful 0/N diagnostic to reach merged notification,
+            # while preserving the unsuccessful run status and dedup behavior.
+            deferred_failure_result = False
 
         # Issue #190: 合并推送（个股+大盘复盘）
-        if merge_notification and (results or market_report) and not args.no_notify:
+        if merge_notification and (results or market_report or batch_coverage) and not args.no_notify:
             parts = []
             if market_report:
                 parts.append(f"# 📈 大盘复盘\n\n{market_report}")
-            if results:
+            if results or batch_coverage:
                 dashboard_content = pipeline.notifier.generate_aggregate_report(
                     results,
                     getattr(config, 'report_type', 'simple'),
@@ -1568,7 +1590,7 @@ def run_full_analysis(
                                     "Failed to resolve market review ViewModel for merged push: %s",
                                     mr_vm_exc,
                                 )
-                        if results:
+                        if results or batch_coverage:
                             # Attach merged ViewModel when market_report is absent or backed by a MarketReviewViewModel.
                             vm_builder = getattr(pipeline.notifier, "build_report_viewmodel", None)
                             if callable(vm_builder) and (not market_report or market_review_vm is not None):
@@ -1628,7 +1650,7 @@ def run_full_analysis(
                     full_content += f"# 📈 大盘复盘\n\n{market_report}\n\n---\n\n"
 
                 # 添加个股决策仪表盘（使用 NotificationService 生成，按 report_type 分支）
-                if results:
+                if results or batch_coverage:
                     dashboard_content = pipeline.notifier.generate_aggregate_report(
                         results,
                         getattr(config, 'report_type', 'simple'),

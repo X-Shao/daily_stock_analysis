@@ -17,6 +17,7 @@ from src.core.market_review_lock import (
     release_market_review_lock,
     try_acquire_market_review_lock,
 )
+from src.core.stock_execution_context import is_current_stock_cancelled
 from src.report_language import normalize_report_language
 from src.services.run_diagnostics import (
     activate_run_diagnostic_context,
@@ -255,6 +256,8 @@ class DailyMarketContextService:
                     self._cache[cache_key] = history_context
                     return history_context
 
+            if is_current_stock_cancelled():
+                return None
             generated = self._run_market_review_context(
                 region=normalized_region,
                 target_date=context_date,
@@ -479,6 +482,8 @@ class DailyMarketContextService:
                 trigger_source="daily_market_context",
                 scope="daily_market_context",
             )
+            if is_current_stock_cancelled():
+                return None
             result = run_market_review(
                 config=config,
                 notifier=notifier,
@@ -548,6 +553,8 @@ class DailyMarketContextService:
     ) -> Optional[DailyMarketContext]:
         wait_interval = _MARKET_REVIEW_LOCK_WAIT_INITIAL_INTERVAL_SECONDS
         for attempt in range(_MARKET_REVIEW_LOCK_WAIT_MAX_ATTEMPTS):
+            if is_current_stock_cancelled():
+                return None
             context = self._load_same_day_history(
                 region=region,
                 target_date=target_date,

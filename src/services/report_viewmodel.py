@@ -208,6 +208,7 @@ class DashboardReportViewModel:
     labels: Mapping[str, str] = field(default_factory=dict)
     market_review: Optional[MarketReviewViewModel] = None
     markdown_fallback: str = ""
+    analysis_coverage: str = ""
 
 
 # Optional hook: ``(result, labels) -> (financials, dividend, sectors)``.
@@ -715,6 +716,7 @@ def build_dashboard_viewmodel(
     show_llm_model: bool = True,
     markdown_fallback: str = "",
     market_status_line: str = "",
+    analysis_coverage: str = "",
     fundamentals_fn: Optional[FundamentalsFn] = None,
     empty_news_fn: Optional[Callable[[Any, str], str]] = None,
     market_review: Optional[MarketReviewViewModel] = None,
@@ -761,6 +763,7 @@ def build_dashboard_viewmodel(
         alert_count=sum(1 for s in stocks if s.has_urgent_risk),
         stocks=stocks,
         market_status_line=_text(market_status_line),
+        analysis_coverage=_text(analysis_coverage),
         models_used=tuple(dict.fromkeys(s.model_used for s in stocks if s.model_used)),
         disclaimer=labels.get("not_investment_advice", ""),
         labels=labels,

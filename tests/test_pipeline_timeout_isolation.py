@@ -94,6 +94,10 @@ def test_pipeline_run_isolates_hung_work_and_saves_completed_results(
 
     assert elapsed < 2.5
     assert sorted(result.code for result in results) == list(healthy_codes)
+    assert results.coverage.succeeded == len(healthy_codes)
+    assert results.coverage.attempted == len(codes)
+    if not hang_in_prefetch:
+        assert results.coverage.failures == (("600519", "timeout"),)
     assert len(saved_batches) == 1
     assert sorted(result.code for result in saved_batches[0][0]) == list(healthy_codes)
     assert saved_batches[0][1] == ReportType.SIMPLE

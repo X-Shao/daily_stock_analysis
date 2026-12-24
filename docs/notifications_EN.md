@@ -4,6 +4,8 @@ This document specifies the P0–P7 notification baseline: supported channels, c
 
 - **Scope summary**: P0 establishes diagnostics & contract baselines; P1 adds live single-channel Web tests; P2 standardizes body templates; P3 adds `report` / `alert` / `system_error` routing; P4 introduces in-process dedup/cooldown/quiet hours/severity filtering; P5 strengthens test redaction and per-channel batch failure isolation; P6-A adds `ntfy`; P6-C adds `Gotify`; P6-D evaluates WebPush / Apprise without adding dependencies; P7 automates the Actions env mapping check without adding runtime dependencies, per-URL templates, cross-process persistence, daily digests, or retry loops.
 
+CLI and daily Actions batch stock reports show completed / eligible targets and list incomplete symbols with coarse failure reasons (timeout, slot wait timeout, analysis failure, or no valid result). Failed targets are never represented as fabricated ratings. Market-closed and unsupported targets are excluded from the count. Unavailable shared market context is disclosed while eligible stocks can continue independently. Coverage is also recorded in the GitHub Actions step summary.
+
 ## Channel Baseline
 
 | Channel | Type | Minimal Keys | Advanced Keys | Notes |
