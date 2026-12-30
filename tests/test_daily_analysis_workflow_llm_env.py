@@ -321,3 +321,85 @@ def test_daily_analysis_runs_native_probe_without_optional_litellm_install(tmp_p
     )
     assert broken_res.returncode != 0
     assert broken_res.stderr.strip() != ""
+
+
+def test_candidate_astra_responses_isolated_tool_roundtrip() -> None:
+    """Candidate-only interface uses Responses and preserves tool call IDs."""
+    import json
+    import os
+    from unittest.mock import patch
+
+    import httpx
+
+    from src.agent.llm_adapter import LLMToolAdapter
+    from src.config import Config
+    from src.llm.transport import create_native_transport, use_transport
+    from src.services.screening.ranker import _call_llm
+
+    workflow = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+    candidate = next(
+        step for step in workflow["jobs"]["screen_candidates"]["steps"]
+        if step.get("run") == "python -m scripts.run_daily_screening"
+    )
+    assert _load_daily_analysis_env()["LLM_OPENAI_API_SURFACE"] == (
+        "${{ vars.LLM_OPENAI_API_SURFACE || secrets.LLM_OPENAI_API_SURFACE }}"
+    )
+    assert candidate["env"]["LLM_OPENAI_API_SURFACE"] == "responses"
+
+    config_env = {
+        "LLM_CHANNELS": "openai",
+        "LLM_OPENAI_PROTOCOL": "openai",
+        "LLM_OPENAI_API_SURFACE": candidate["env"]["LLM_OPENAI_API_SURFACE"],
+        "LLM_OPENAI_BASE_URL": "https://api.openai.com/v1",
+        "LLM_OPENAI_API_KEY": "offline-test-key",
+        "LLM_OPENAI_MODELS": "gpt-6.3-astra",
+        "LLM_OPENAI_ENABLED": "true",
+    }
+    with patch.dict(os.environ, config_env, clear=True), patch("src.config.setup_env"):
+        cfg = Config._load_from_env()
+    assert cfg.llm_model_list[0]["litellm_params"]["model"] == "openai/responses/gpt-6.3-astra"
+
+    calls = []
+    ranking_text = '{"ranked":[{"code":"600001","llm_score":90}]}'
+    final_text = '{"decision":"observe"}'
+
+    def handler(request):
+        assert request.url.path == "/v1/responses"
+        body = json.loads(request.content)
+        assert body["model"] == "gpt-6.3-astra"
+        assert body["store"] is False
+        calls.append(body)
+        if len(calls) == 1:
+            assert body["text"]["format"]["type"] == "json_object"
+            items = [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": ranking_text}]}]
+        elif len(calls) == 2:
+            assert any(tool["name"] == "get_quote" for tool in body["tools"])
+            items = [
+                {"type": "reasoning", "id": "rs_test", "encrypted_content": "opaque-test"},
+                {"type": "function_call", "id": "fc_test", "call_id": "call_test", "name": "get_quote", "arguments": '{"code":"600001"}'},
+            ]
+        else:
+            assert any(item.get("type") == "reasoning" and item.get("encrypted_content") == "opaque-test" for item in body["input"])
+            assert any(item.get("type") == "function_call" and item.get("call_id") == "call_test" for item in body["input"])
+            assert any(item.get("type") == "function_call_output" and item.get("call_id") == "call_test" for item in body["input"])
+            items = [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": final_text}]}]
+        return httpx.Response(200, json={"id": f"resp_{len(calls)}", "model": "gpt-6.3-astra",
+            "status": "completed", "output": items})
+
+    tools = [{"type": "function", "function": {"name": "get_quote", "description": "offline quote",
+        "parameters": {"type": "object", "properties": {"code": {"type": "string"}}}}}]
+    with use_transport(create_native_transport(http_transport=httpx.MockTransport(handler))):
+        assert _call_llm("rank fixture", "offline-test-key", "openai/gpt-6.3-astra", "",
+                         channels=cfg.llm_channels) == ranking_text
+        adapter = LLMToolAdapter(cfg)
+        initial = [{"role": "user", "content": "analyze 600001"}]
+        first = adapter.call_with_tools(messages=initial, tools=tools)
+        assert [call.id for call in first.tool_calls] == ["call_test"]
+        history = initial + [{
+            "role": "assistant", "content": first.content, "_trace_model": first.model,
+            "_trace_provider": first.provider, "provider_blocks": first.provider_blocks,
+            "reasoning_content": first.reasoning_content,
+            "tool_calls": [{"id": tool.id, "name": tool.name, "arguments": tool.arguments} for tool in first.tool_calls],
+        }, {"role": "tool", "name": "get_quote", "tool_call_id": "call_test", "content": '{"price":10}'}]
+        assert json.loads(adapter.call_with_tools(messages=history, tools=tools).content) == {"decision": "observe"}
+    assert len(calls) == 3

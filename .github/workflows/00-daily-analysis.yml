@@ -668,7 +668,8 @@ jobs:
           SINGLE_STOCK_NOTIFY: 'false'
           LLM_CHANNELS: ${{ vars.LLM_CHANNELS || secrets.LLM_CHANNELS }}
           LLM_OPENAI_PROTOCOL: ${{ vars.LLM_OPENAI_PROTOCOL || secrets.LLM_OPENAI_PROTOCOL }}
-          LLM_OPENAI_API_SURFACE: ${{ vars.LLM_OPENAI_API_SURFACE || secrets.LLM_OPENAI_API_SURFACE }}
+          # Astra function calling uses Responses; keep the watchlist job's configured surface.
+          LLM_OPENAI_API_SURFACE: 'responses'
           LLM_OPENAI_BASE_URL: ${{ vars.LLM_OPENAI_BASE_URL || secrets.LLM_OPENAI_BASE_URL }}
           LLM_OPENAI_API_KEY: ${{ secrets.LLM_OPENAI_API_KEY }}
           LLM_OPENAI_API_KEYS: ${{ secrets.LLM_OPENAI_API_KEYS }}
